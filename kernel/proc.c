@@ -37,6 +37,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;
   }
   kvminithart();
 }
@@ -111,6 +112,17 @@ found:
     return 0;
   }
 
+  // 获取进程的独立内核页表
+  p->k_pagetable = kvminit_for_proc();
+  if (p->k_pagetable == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // 将内核栈映射到进程的内核页表中
+  uvmmap(p->k_pagetable, p->kstack, p->kstack_pa, PGSIZE, PTE_R | PTE_W);
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -128,6 +140,11 @@ static void freeproc(struct proc *p) {
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  if (p->k_pagetable){
+    uvmunmap(p->k_pagetable, p->kstack, 1, 0); // 解除映射，但不释放内核栈
+    free_proc_kpagetable(p->k_pagetable);
+  }
+  p->k_pagetable = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -193,6 +210,9 @@ void userinit(void) {
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
 
+  // 第一个用户空间进程，将用户空间页表映射到内核页表
+  sync_pagetable(p->pagetable, p->k_pagetable, 0, PGSIZE);
+
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
   p->trapframe->sp = PGSIZE;  // user stack pointer
@@ -213,9 +233,16 @@ int growproc(int n) {
 
   sz = p->sz;
   if (n > 0) {
+    // 加上PLIC限制
+    if (PGROUNDUP(sz + n) >= PLIC){
+      return -1;
+    }
+
     if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
     }
+    // 复制一份到内核页表
+    sync_pagetable(p->pagetable, p->k_pagetable, sz - n, sz);
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
@@ -242,6 +269,9 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+
+  // 复制到新进程的内核页表
+  sync_pagetable(np->pagetable, np->k_pagetable, 0, np->sz);
 
   np->parent = p;
 
@@ -430,7 +460,14 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        // 切换到进程的内核页表
+        w_satp(MAKE_SATP(p->k_pagetable));
+        sfence_vma();
+
         swtch(&c->context, &p->context);
+
+        kvminithart(); // 切换回内核页表
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.

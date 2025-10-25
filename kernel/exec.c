@@ -61,6 +61,9 @@ int exec(char *path, char **argv) {
   uvmclear(pagetable, sz - 2 * PGSIZE);
   sp = sz;
   stackbase = sp - PGSIZE;
+  
+  // 复制用户进程页表到进程内核页表
+  sync_pagetable(pagetable, p->k_pagetable, 0, sz);
 
   // Push argument strings, prepare rest of stack in ustack.
   for (argc = 0; argv[argc]; argc++) {
@@ -96,6 +99,10 @@ int exec(char *path, char **argv) {
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp;          // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+
+  if (p->pid == 1){
+    vmprint(p->pagetable);
+  }
 
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
